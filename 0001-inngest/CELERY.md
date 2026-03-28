@@ -153,6 +153,15 @@ Running Celery in production requires:
 
 Inngest (cloud) eliminates all of this.
 
+### 9. No Sub-Agent Delegation Primitives
+Inngest provides three sub-agent patterns (sync via `step.invoke()`, async via `step.sendEvent()`, scheduled via `step.sendEvent()` + `ts`) that enable context compression — sub-agents return summaries (90%+ token reduction) instead of polluting the parent's context. In Celery:
+- Sync delegation = blocking `.get()` call (loses durability benefits)
+- Async delegation = `apply_async()` with a callback (fragile, manual routing)
+- Scheduled delegation = `eta`/`countdown` parameter (works, but no smart context — the task description is frozen at scheduling time, unlike Inngest's scheduled sub-agents which run with live data)
+
+### 10. Context Management Is Your Problem
+Inngest's Utah reference implementation revealed that context management (not LLM calls) is the hardest production problem. Their solution: two-tier pruning (soft-trim old tool results, hard-clear at 50K chars), session compaction (summarize history when tokens exceed threshold), budget warnings, and overflow recovery. In Celery, all of this would be custom application code — no framework support.
+
 ---
 
 ## Side-by-Side Comparison
@@ -171,6 +180,9 @@ Inngest (cloud) eliminates all of this.
 | Language | Python | TS, Python, Go, Kotlin |
 | Cost model | Infra cost (cheap) | Per-execution (free tier available) |
 | Vendor lock-in | None | Some (mitigated by open-source server) |
+| Sub-agent delegation | DIY (callbacks, apply_async) | Built-in (invoke, sendEvent, scheduled) |
+| Context management | DIY (application code) | Patterns documented + reference impl (Utah) |
+| AI-specific APIs | None | `step.ai.wrap`, `step.ai.infer`, AgentKit |
 
 ---
 
@@ -198,6 +210,12 @@ Inngest (cloud) eliminates all of this.
 - Inngest homepage: https://inngest.com/
 - Inngest blog — "How to Build a Durable AI Agent with Inngest": https://inngest.com/blog/ai-agents-inngest-durable-steps
 - Inngest vs. Legacy Queues: https://www.inngest.com/compare-to-legacy-queues
+- Inngest vs. Temporal: https://inngest.com/compare-to-temporal
+- Inngest AI & Agents: https://inngest.com/ai
+- Inngest blog — "Building Durable AI Agents: Context Engineering": https://inngest.com/blog/building-durable-agents
+- Inngest blog — "Three Sub-Agent Patterns": https://inngest.com/blog/three-patterns-you-need-for-agentic-systems
+- Inngest blog — "Your Agent Needs a Harness, Not a Framework": https://inngest.com/blog/your-agent-needs-a-harness-not-a-framework
+- Utah reference implementation: https://github.com/inngest/utah
 - Celery documentation: https://docs.celeryq.dev/en/stable/
 - Celery Canvas (workflow primitives): https://docs.celeryq.dev/en/stable/userguide/canvas.html
-- Temporal vs. Inngest comparison: https://inngest.com/compare-to-temporal
+- Anthropic — "Building Effective Agents": https://www.anthropic.com/engineering/building-effective-agents
