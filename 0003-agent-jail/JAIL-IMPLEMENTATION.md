@@ -1,0 +1,503 @@
+# Agent Jail — Implementation
+
+## 1. The `agent-jail.sh` Script
+
+```bash
+#!/usr/bin/env bash
+# agent-jail.sh — Sandbox wrapper for AI coding agents using bubblewrap
+# Layers: namespace isolation, env control, resource limits, optional proxy, optional browser
+set -euo pipefail
+
+# ─── Defaults ────────────────────────────────────────────────────────────────
+
+VERSION="0.1.0"
+DEFAULT_CMD=(bash)
+PROXY_PORT=8118
+MEMORY_LIMIT="2G"
+NPROC_LIMIT=4096
+NOFILE_LIMIT=65536
+
+# Env vars that are NEVER forwarded, even if explicitly requested
+ENV_BLOCKLIST=(
+  AWS_SECRET_ACCESS_KEY
+  AWS_SESSION_TOKEN
+  SSH_AUTH_SOCK
+  GPG_AGENT_INFO
+  GIT_ASKPASS
+)
+
+# Default proxy allowlist (one regex per line, for tinyproxy FilterExtended)
+DEFAULT_ALLOWLIST=(
+  '^api\.anthropic\.com$'
+  '^sentry\.io$'
+  '^(.*\.)?github\.com$'
+  '^(.*\.)?githubusercontent\.com$'
+  '^registry\.npmjs\.org$'
+  '^pypi\.org$'
+  '^files\.pythonhosted\.org$'
+)
+
+# Dirs that are NEVER mounted writable
+SENSITIVE_DIRS=(.ssh .gnupg .aws .mozilla .password-store)
+
+# AI tool dirs mounted read-write inside $HOME tmpfs
+AI_TOOL_DIRS=(.claude .codex .aider .opencode)
+
+# Dotfiles/dirs mounted read-only inside $HOME tmpfs
+RO_HOME_ENTRIES=(.gitconfig .config .local/share/mise .cargo/registry)
+
+# ─── CLI Parsing ─────────────────────────────────────────────────────────────
+
+BROWSER=false
+LOCKDOWN=false
+NET_LIMIT=false
+DRY_RUN=false
+EXTRA_HOSTS=()
+EXTRA_ENVS=()
+PROJECT_DIR=""
+USER_CMD=()
+
+usage() {
+  cat <<EOF
+agent-jail.sh v${VERSION} — Sandbox AI coding agents with bubblewrap
+
+USAGE:
+  agent-jail.sh [OPTIONS] <project-dir> [-- <command> [args...]]
+
+OPTIONS:
+  --browser           Mount /dev/shm, Playwright cache, set PLAYWRIGHT_CHROMIUM_SANDBOX=0
+  --lockdown          Read-only project dir, no network (--unshare-net)
+  --net-limit         Start tinyproxy with hostname allowlist (advisory egress filtering)
+  --allow-host PAT    Add regex pattern to proxy allowlist (repeatable, implies --net-limit)
+  --env VAR           Forward env var into sandbox (repeatable). Blocked: ${ENV_BLOCKLIST[*]}
+  --dry-run           Print the bwrap command without executing
+  --help              Show this help
+
+DEFAULTS:
+  Command:            bash
+  Resource limits:    NPROC=${NPROC_LIMIT}, NOFILE=${NOFILE_LIMIT}, CORE=0, MEM=${MEMORY_LIMIT}
+  Home:               tmpfs with selective dotfile layering
+  Env:                cleared; only HOME, PATH, TERM, HOSTNAME set
+
+EXAMPLES:
+  agent-jail.sh ~/Projects/myapp -- claude --dangerously-skip-permissions
+  agent-jail.sh --env ANTHROPIC_API_KEY --net-limit ~/Projects/myapp
+  agent-jail.sh --browser ~/Projects/myapp -- browser-tool launch https://example.com -s h1
+  agent-jail.sh --lockdown ~/Projects/myapp
+  agent-jail.sh --dry-run ~/Projects/myapp
+EOF
+  exit 0
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --browser)    BROWSER=true; shift ;;
+    --lockdown)   LOCKDOWN=true; shift ;;
+    --net-limit)  NET_LIMIT=true; shift ;;
+    --allow-host) EXTRA_HOSTS+=("$2"); NET_LIMIT=true; shift 2 ;;
+    --env)        EXTRA_ENVS+=("$2"); shift 2 ;;
+    --dry-run)    DRY_RUN=true; shift ;;
+    --help|-h)    usage ;;
+    --)           shift; USER_CMD=("$@"); break ;;
+    -*)           echo "Unknown option: $1" >&2; exit 1 ;;
+    *)
+      if [[ -z "$PROJECT_DIR" ]]; then
+        PROJECT_DIR="$1"; shift
+      else
+        echo "Unexpected argument: $1 (project dir already set to $PROJECT_DIR)" >&2; exit 1
+      fi
+      ;;
+  esac
+done
+
+if [[ -z "$PROJECT_DIR" ]]; then
+  echo "Error: <project-dir> is required. Run with --help for usage." >&2
+  exit 1
+fi
+
+PROJECT_DIR="$(realpath "$PROJECT_DIR")"
+if [[ ! -d "$PROJECT_DIR" ]]; then
+  echo "Error: $PROJECT_DIR is not a directory" >&2
+  exit 1
+fi
+
+if [[ ${#USER_CMD[@]} -eq 0 ]]; then
+  USER_CMD=("${DEFAULT_CMD[@]}")
+fi
+
+# ─── Dependency Checks ───────────────────────────────────────────────────────
+
+check_dep() {
+  if ! command -v "$1" &>/dev/null; then
+    echo "Error: '$1' is required but not found. Install: $2" >&2
+    exit 1
+  fi
+}
+
+check_dep bwrap "sudo apt install bubblewrap  OR  sudo pacman -S bubblewrap"
+check_dep prlimit "part of util-linux (should be pre-installed)"
+
+if $NET_LIMIT; then
+  check_dep tinyproxy "sudo apt install tinyproxy  OR  sudo pacman -S tinyproxy"
+fi
+
+# ─── Proxy Setup (Layer 4, optional) ─────────────────────────────────────────
+
+PROXY_PID=""
+PROXY_CONF=""
+PROXY_FILTER=""
+
+cleanup() {
+  if [[ -n "$PROXY_PID" ]]; then
+    kill "$PROXY_PID" 2>/dev/null || true
+    wait "$PROXY_PID" 2>/dev/null || true
+  fi
+  [[ -n "$PROXY_CONF" ]] && rm -f "$PROXY_CONF"
+  [[ -n "$PROXY_FILTER" ]] && rm -f "$PROXY_FILTER"
+}
+trap cleanup EXIT
+
+if $NET_LIMIT && ! $LOCKDOWN; then
+  PROXY_CONF=$(mktemp /tmp/agent-jail-proxy-XXXX.conf)
+  PROXY_FILTER=$(mktemp /tmp/agent-jail-filter-XXXX.txt)
+
+  # Write allowlist
+  for pat in "${DEFAULT_ALLOWLIST[@]}"; do
+    echo "$pat" >> "$PROXY_FILTER"
+  done
+  for pat in "${EXTRA_HOSTS[@]}"; do
+    echo "$pat" >> "$PROXY_FILTER"
+  done
+
+  cat > "$PROXY_CONF" <<EOF
+Port ${PROXY_PORT}
+Listen 127.0.0.1
+Timeout 600
+MaxClients 20
+LogLevel Error
+FilterDefaultDeny Yes
+Filter "${PROXY_FILTER}"
+FilterURLs Off
+FilterExtended On
+EOF
+
+  tinyproxy -c "$PROXY_CONF" &
+  PROXY_PID=$!
+  sleep 0.3
+
+  # Verify tinyproxy started
+  if ! kill -0 "$PROXY_PID" 2>/dev/null; then
+    echo "Error: tinyproxy failed to start. Check config." >&2
+    exit 1
+  fi
+fi
+
+# ─── Build bwrap Command (Layers 1 + 2) ─────────────────────────────────────
+
+BWRAP_ARGS=()
+
+# --- Layer 1: Filesystem ---
+
+# Read-only base: entire host filesystem visible but not writable
+BWRAP_ARGS+=(--ro-bind / /)
+
+# Project directory: read-write (or read-only in lockdown)
+if $LOCKDOWN; then
+  BWRAP_ARGS+=(--ro-bind "$PROJECT_DIR" "$PROJECT_DIR")
+else
+  BWRAP_ARGS+=(--bind "$PROJECT_DIR" "$PROJECT_DIR")
+fi
+
+# Fresh tmpfs for temp dirs (don't leak host /tmp contents)
+BWRAP_ARGS+=(--tmpfs /tmp)
+BWRAP_ARGS+=(--tmpfs /run)
+
+# Minimal /dev (null, zero, random, urandom only — no host device access)
+BWRAP_ARGS+=(--dev /dev)
+
+# Fresh procfs scoped to sandbox PID namespace
+BWRAP_ARGS+=(--proc /proc)
+
+# --- Home directory: tmpfs base with selective layering ---
+
+BWRAP_ARGS+=(--tmpfs "$HOME")
+
+# AI tool dirs: read-write (agent needs to write state here)
+for dir in "${AI_TOOL_DIRS[@]}"; do
+  [[ -d "$HOME/$dir" ]] && BWRAP_ARGS+=(--bind "$HOME/$dir" "$HOME/$dir")
+done
+
+# Read-only dotfiles (config, git identity, etc.)
+for entry in "${RO_HOME_ENTRIES[@]}"; do
+  [[ -e "$HOME/$entry" ]] && BWRAP_ARGS+=(--ro-bind "$HOME/$entry" "$HOME/$entry")
+done
+
+# --- Browser support (Layer 5, optional) ---
+
+if $BROWSER; then
+  # Chromium needs shared memory for IPC between processes
+  BWRAP_ARGS+=(--dev-bind /dev/shm /dev/shm)
+  # Playwright's bundled Chromium
+  [[ -d "$HOME/.cache/ms-playwright" ]] && \
+    BWRAP_ARGS+=(--ro-bind "$HOME/.cache/ms-playwright" "$HOME/.cache/ms-playwright")
+  # npm/node cache may be needed for browser-tool
+  [[ -d "$HOME/.cache/node" ]] && \
+    BWRAP_ARGS+=(--ro-bind "$HOME/.cache/node" "$HOME/.cache/node")
+  [[ -d "$HOME/.npm" ]] && \
+    BWRAP_ARGS+=(--ro-bind "$HOME/.npm" "$HOME/.npm")
+fi
+
+# --- Namespace isolation ---
+
+# Isolate PID namespace: sandbox cannot see or signal host processes
+BWRAP_ARGS+=(--unshare-pid)
+# Isolate UTS: sandbox gets its own hostname
+BWRAP_ARGS+=(--unshare-uts)
+# Isolate IPC: no shared memory segments with host
+BWRAP_ARGS+=(--unshare-ipc)
+
+# Lockdown: also isolate network (no connectivity at all)
+if $LOCKDOWN; then
+  BWRAP_ARGS+=(--unshare-net)
+fi
+
+# Kill sandbox if parent dies (no orphaned processes)
+BWRAP_ARGS+=(--die-with-parent)
+# New session: prevents TIOCSTI terminal injection (CVE-2017-5226)
+BWRAP_ARGS+=(--new-session)
+
+# --- Layer 2: Environment control ---
+
+# Start with empty environment — nothing leaks from host shell
+BWRAP_ARGS+=(--clearenv)
+
+# Minimal required env vars
+BWRAP_ARGS+=(--setenv HOME "$HOME")
+BWRAP_ARGS+=(--setenv PATH "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$HOME/.local/bin:$HOME/.cargo/bin")
+BWRAP_ARGS+=(--setenv TERM "${TERM:-xterm}")
+BWRAP_ARGS+=(--setenv HOSTNAME ai-sandbox)
+BWRAP_ARGS+=(--setenv LANG "${LANG:-C.UTF-8}")
+
+# Browser support env
+if $BROWSER; then
+  BWRAP_ARGS+=(--setenv PLAYWRIGHT_CHROMIUM_SANDBOX 0)
+fi
+
+# Proxy env vars (only if proxy is active)
+if $NET_LIMIT && ! $LOCKDOWN; then
+  BWRAP_ARGS+=(--setenv http_proxy "http://127.0.0.1:${PROXY_PORT}")
+  BWRAP_ARGS+=(--setenv https_proxy "http://127.0.0.1:${PROXY_PORT}")
+  BWRAP_ARGS+=(--setenv HTTP_PROXY "http://127.0.0.1:${PROXY_PORT}")
+  BWRAP_ARGS+=(--setenv HTTPS_PROXY "http://127.0.0.1:${PROXY_PORT}")
+fi
+
+# Forward user-requested env vars (with blocklist enforcement)
+is_blocked() {
+  local var="$1"
+  for blocked in "${ENV_BLOCKLIST[@]}"; do
+    [[ "$var" == "$blocked" ]] && return 0
+  done
+  return 1
+}
+
+for var in "${EXTRA_ENVS[@]}"; do
+  if is_blocked "$var"; then
+    echo "Warning: refusing to forward blocked env var: $var" >&2
+    continue
+  fi
+  if [[ -n "${!var:-}" ]]; then
+    BWRAP_ARGS+=(--setenv "$var" "${!var}")
+  else
+    echo "Warning: env var $var is not set, skipping" >&2
+  fi
+done
+
+# --- Command separator ---
+BWRAP_ARGS+=(-- "${USER_CMD[@]}")
+
+# ─── Build Full Command (Layer 3: Resource Limits) ───────────────────────────
+
+PRLIMIT_CMD=(
+  prlimit
+    "--nproc=${NPROC_LIMIT}"    # Max processes (prevents fork bombs)
+    "--nofile=${NOFILE_LIMIT}"  # Max open file descriptors
+    "--core=0"                  # No core dumps (may contain secrets)
+  --
+  bwrap "${BWRAP_ARGS[@]}"
+)
+
+# ─── Dry Run ─────────────────────────────────────────────────────────────────
+
+if $DRY_RUN; then
+  echo "# agent-jail.sh dry run"
+  echo "# Project: $PROJECT_DIR"
+  echo "# Command: ${USER_CMD[*]}"
+  echo "# Lockdown: $LOCKDOWN"
+  echo "# Browser: $BROWSER"
+  echo "# Net-limit: $NET_LIMIT"
+  echo ""
+
+  if $NET_LIMIT && ! $LOCKDOWN; then
+    echo "# Proxy allowlist:"
+    cat "$PROXY_FILTER" | sed 's/^/#   /'
+    echo ""
+  fi
+
+  # Print the full command
+  if command -v systemd-run &>/dev/null && systemctl --user is-system-running &>/dev/null 2>&1; then
+    echo "systemd-run --user --scope --quiet \\"
+    echo "  -p MemoryMax=${MEMORY_LIMIT} \\"
+    echo "  -p MemorySwapMax=0 \\"
+    echo "  -p TasksMax=${NPROC_LIMIT} \\"
+    echo "  -- \\"
+  fi
+  printf '%q ' "${PRLIMIT_CMD[@]}"
+  echo ""
+  exit 0
+fi
+
+# ─── Execute (Layer 3: cgroup memory limit via systemd-run if available) ─────
+
+if command -v systemd-run &>/dev/null && systemctl --user is-system-running &>/dev/null 2>&1; then
+  exec systemd-run --user --scope --quiet \
+    -p "MemoryMax=${MEMORY_LIMIT}" \
+    -p "MemorySwapMax=0" \
+    -p "TasksMax=${NPROC_LIMIT}" \
+    -- "${PRLIMIT_CMD[@]}"
+else
+  exec "${PRLIMIT_CMD[@]}"
+fi
+```
+
+## 2. Usage Examples
+
+### Run Claude Code in the sandbox
+
+```bash
+# Basic: sandbox with env var forwarding
+./agent-jail.sh --env ANTHROPIC_API_KEY ~/Projects/myapp -- claude --dangerously-skip-permissions
+
+# With network filtering (advisory proxy)
+./agent-jail.sh --env ANTHROPIC_API_KEY --net-limit ~/Projects/myapp -- claude --dangerously-skip-permissions
+
+# Allow extra host through the proxy
+./agent-jail.sh --env ANTHROPIC_API_KEY --net-limit \
+  --allow-host '^api\.openai\.com$' \
+  ~/Projects/myapp -- claude --dangerously-skip-permissions
+```
+
+### Run OpenAI Codex
+
+```bash
+./agent-jail.sh --env OPENAI_API_KEY ~/Projects/myapp -- codex
+```
+
+### Run browser-tool inside the sandbox
+
+```bash
+# The --browser flag mounts /dev/shm, Playwright cache, and disables Chromium's internal sandbox
+./agent-jail.sh --browser ~/Projects/myapp -- browser-tool launch "https://example.com" -s "h1" --markdown
+```
+
+### Lockdown mode (untrusted workload)
+
+```bash
+# Project mounted read-only, network fully isolated
+./agent-jail.sh --lockdown ~/Projects/untrusted-code
+```
+
+### Inspect what the sandbox would do
+
+```bash
+./agent-jail.sh --dry-run --browser --net-limit --env ANTHROPIC_API_KEY ~/Projects/myapp -- claude
+```
+
+### Forward multiple env vars
+
+```bash
+./agent-jail.sh --env ANTHROPIC_API_KEY --env GITHUB_TOKEN --env NODE_EXTRA_CA_CERTS ~/Projects/myapp
+```
+
+## 3. Dependency Checklist
+
+| Dependency | Required | Install | Notes |
+|---|---|---|---|
+| `bubblewrap` (bwrap) | Yes | `apt install bubblewrap` / `pacman -S bubblewrap` | Core sandbox mechanism |
+| `prlimit` | Yes | Part of `util-linux` (pre-installed on all distros) | Resource limits |
+| `tinyproxy` | Only with `--net-limit` | `apt install tinyproxy` / `pacman -S tinyproxy` | Advisory egress proxy |
+| `systemd-run` | No (optional) | Part of `systemd` (pre-installed on most distros) | cgroup memory limits; graceful fallback if unavailable |
+| Linux kernel 5.10+ | Yes | — | bwrap user namespaces. Kernel 5.13+ for future Landlock layer |
+
+### Verify your system
+
+```bash
+# Check all dependencies
+for cmd in bwrap prlimit; do
+  command -v $cmd &>/dev/null && echo "OK: $cmd" || echo "MISSING: $cmd"
+done
+command -v tinyproxy &>/dev/null && echo "OK: tinyproxy (optional)" || echo "INFO: tinyproxy not installed (needed for --net-limit)"
+uname -r  # kernel version
+```
+
+## 4. Known Limitations
+
+Mapped to the threat model from JAIL.md:
+
+| Threat | Severity | Protection | Gap |
+|---|---|---|---|
+| **Credential exfiltration (filesystem)** | Critical | $HOME is tmpfs; .ssh/.gnupg/.aws never mounted | Host `/` is visible read-only — if secrets are stored outside $HOME (e.g., `/etc/`), they can be read |
+| **Credential exfiltration (env vars)** | Critical | `--clearenv` + explicit allowlist + blocklist enforcement | User must remember to use `--env` for needed vars; no automatic detection of sensitive vars beyond the blocklist |
+| **Destructive file operations** | High | Project dir is the only writable host path; $HOME is tmpfs | Agent can still destroy files in the project dir. Use git as the real safety net. |
+| **Network data leak** | High | `--net-limit` proxy filters by hostname | **Advisory only** — programs can bypass `http_proxy` env vars and connect directly. Non-bypassable filtering requires slirp4netns (future improvement) |
+| **Sandbox escape (/proc/self/root)** | Medium | Mount namespace makes `/proc/self/root` point to sandbox root | No Landlock enforcement yet — symlink tricks within writable mounts are theoretically possible |
+| **Resource exhaustion** | Medium | prlimit + cgroup limits | cgroup limits require systemd user session; without it, only rlimits are applied (less robust for memory) |
+| **Process interference (ptrace)** | Low | PID namespace + `--new-session` | No seccomp filter yet — ptrace is not blocked at the syscall level |
+
+### What this does NOT protect against
+
+- **Direct socket connections bypassing the proxy** — `--net-limit` is advisory. Use `--lockdown` for hard network isolation.
+- **Kernel exploits** — this is a process sandbox, not a VM. A kernel vulnerability can escape any namespace.
+- **Data exfiltration via the project directory** — if the agent writes secrets to a file in the project dir, they persist after the sandbox exits.
+- **Time-of-check/time-of-use races** — bwrap mount setup is atomic per mount, but complex mount trees have inherent ordering.
+
+## 5. Future Improvements
+
+From BWRAP-HARDENING.md, in recommended order:
+
+### Next: Landlock Helper (moderate effort)
+
+A Python script (`landlock_helper.py` from BWRAP-HARDENING.md Section 3) that applies Landlock V1+ filesystem restrictions after bwrap sets up namespaces. This closes:
+- `/proc` escape routes
+- Symlink traversal within writable mounts
+- Acts as insurance against namespace bugs
+
+Integration: `bwrap ... -- python3 landlock_helper.py <command>`
+
+### Later: Enforced Network Proxy (significant effort)
+
+Replace advisory tinyproxy with `--unshare-net` + `slirp4netns` + tinyproxy. This makes network filtering non-bypassable at the namespace level. Requires PID coordination between bwrap, slirp4netns, and nsenter (see BWRAP-HARDENING.md Section 2, Approach C).
+
+### Later: seccomp-bpf Filter (moderate effort)
+
+Block ~30 dangerous syscalls: `ptrace`, `bpf`, `init_module`, `kexec_load`, `mount`, `umount2`, `pivot_root`, `unshare`, `setns`. Must return `ENOSYS` (not `EPERM`) for `clone3()` to avoid breaking glibc 2.34+. Breaks: debuggers (strace/gdb), Docker/Podman, Chromium without `--no-sandbox`. Everything else works (see BWRAP-HARDENING.md Section 3 seccomp compatibility table).
+
+### Hardening layer summary
+
+| Layer | Status | Effort | Threat Coverage |
+|---|---|---|---|
+| Namespaces (bwrap) | Implemented | — | Filesystem, process, IPC isolation |
+| Env control (clearenv) | Implemented | — | Credential exfiltration (env vars) |
+| Resource limits (prlimit + cgroup) | Implemented | — | Fork bombs, OOM, FD exhaustion |
+| Advisory proxy (tinyproxy) | Implemented (--net-limit) | — | Network leak (most tools) |
+| Landlock | Not yet | Moderate | Sandbox escape hardening |
+| Enforced proxy (slirp4netns) | Not yet | Significant | Network leak (all traffic) |
+| seccomp | Not yet | Moderate | ptrace, module loading, namespace escape |
+
+## Sources
+
+- JAIL.md — threat model and architecture
+- SANDBOX-COMPAT.md — browser and env var compatibility
+- BWRAP-HARDENING.md — hardening layers, Landlock helper, proxy options, seccomp compatibility
+- bwrap(1) — https://manpages.debian.org/testing/bubblewrap/bwrap.1.en.html
+- tinyproxy — https://tinyproxy.github.io/
+- prlimit(1) — https://man7.org/linux/man-pages/man1/prlimit.1.html
