@@ -34,6 +34,7 @@ JAIL.md Section 2 documents the `/proc/self/root` escape vector (real incident a
 - What does Landlock add on top? Show a minimal Landlock example (C or Python with ctypes) that restricts filesystem access after fork, before exec.
 - Are there other known escape vectors for bwrap sandboxes? (symlink races, mount propagation, `/sys` abuse)
 - What agent functionality breaks if we block `/proc/self/root` and similar escape paths? (e.g., does masking `/proc` entries affect process management, debugging, or tool compatibility?)
+- What tools can be affected by **seccomp** ?  
 
 ### 4. Lightweight Network Proxy
 

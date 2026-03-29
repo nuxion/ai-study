@@ -409,6 +409,44 @@ Masking `/proc/self/root` (e.g., bind-mount `/dev/null` on it) is **safe for typ
 
 **However**, in our bwrap setup with `--ro-bind / /` and `--unshare-pid`, masking `/proc/self/root` is unnecessary: it already points to the sandbox root (the read-only `/`). The real protection comes from the mount namespace + read-only mounts + Landlock.
 
+### What tools are affected by seccomp?
+
+A restrictive seccomp-bpf filter (like ai-jail's, blocking ~30 dangerous syscalls) does **not** break most development tools. Only three categories are affected.
+
+#### Critical distinction: clone() for spawning vs. namespaces
+
+The seccomp filter does NOT block `clone()` entirely — that would break all software. It blocks `clone()` with **namespace flags** (`CLONE_NEWUSER`, `CLONE_NEWPID`, `CLONE_NEWNET`, etc.) via argument inspection. Standard process spawning (`fork()`/`exec()`, threads via `CLONE_THREAD`) is always allowed.
+
+**The `clone3` footgun:** If the filter returns `EPERM` for `clone3()` instead of `ENOSYS`, modern glibc (2.34+) will NOT fall back to `clone()` and basic process spawning breaks across the board. The filter **must** return `ENOSYS` for `clone3()` to trigger the fallback path.
+
+#### Compatibility table
+
+| Tool | Works? | Blocked Syscalls | Workaround |
+|---|---|---|---|
+| **Headless Chromium / Playwright** | Partial | `clone(NS flags)`, `unshare`, `seccomp` | `--no-sandbox` / `PLAYWRIGHT_CHROMIUM_SANDBOX=0` |
+| **Docker / Podman CLI** | **NO** | `mount`, `pivot_root`, `unshare`, `setns`, `clone(NS)` | External daemon via socket only |
+| **strace / gdb / debuggers** | **NO** | `ptrace` | Debug outside sandbox |
+| git | YES | — | — |
+| Node.js | YES | — | Ensure `clone3` returns `ENOSYS` |
+| Python | YES | — | — |
+| gcc / rustc / go build | YES | — | — |
+| curl / wget | YES | — | — |
+| bash / fish / zsh | YES | — | — |
+| cargo / npm / pip | YES | — | — |
+| make / cmake / ninja | YES | — | — |
+
+#### Details on the three affected categories
+
+**Chromium** — has its own two-layer sandbox: Layer 1 uses `clone(CLONE_NEWUSER, CLONE_NEWPID)` for namespace isolation, Layer 2 installs its own seccomp filter. The outer seccomp filter blocks the namespace creation calls, so Layer 1 fails. Workaround: `--no-sandbox` flag disables Chromium's internal sandbox. This is safe when already inside an outer sandbox (bwrap provides the isolation instead). Nested seccomp filters (Layer 2) actually work fine — seccomp is stackable with AND semantics.
+
+**Container runtimes** — Docker/Podman need `mount()`, `pivot_root()`, `unshare()`, `setns()`, and `clone()` with namespace flags. These are exactly the syscalls a sandbox blocks. Running containers inside a sandbox is essentially sandbox escape. The only option is talking to an external Docker daemon via the socket (but mounting the Docker socket is itself a security risk — see JAIL.md).
+
+**Debuggers** — `ptrace` is intentionally blocked because it enables sandbox escape (a ptrace'd process can modify syscall arguments to bypass seccomp). `strace` is 100% ptrace. `gdb`/`lldb` need it for breakpoints, single-stepping, memory inspection. `perf` uses `perf_event_open` (also commonly blocked). Use printf-debugging or log-based debugging inside the sandbox, or debug outside it.
+
+#### Everything else works
+
+Standard dev tools — compilers, interpreters, shells, build tools, package managers, network tools, VCS — use only standard POSIX syscalls (`fork`, `exec`, `read`, `write`, `mmap`, `socket`, `connect`, etc.) and are completely unaffected.
+
 ---
 
 ## 4. Lightweight Network Proxy
@@ -578,7 +616,7 @@ mitmproxy --mode regular --listen-port 8118 -s allowlist_addon.py
 | **Landlock** | Python/C helper + `landlock_restrict_self()` | Sandbox escape (/proc tricks, symlinks), fine-grained FS | No | Moderate | Add next |
 | **Proxy (advisory)** | tinyproxy with allowlist | Network data leak (most tools respect proxy) | No | Trivial | Add now |
 | **Proxy (enforced)** | slirp4netns + `--unshare-net` + tinyproxy | Network data leak (all traffic) | No | Significant | Future |
-| **seccomp** | BPF filter blocking dangerous syscalls | ptrace, module loading, namespace escape | No | Moderate | Future |
+| **seccomp** | BPF filter blocking dangerous syscalls | ptrace, module loading, namespace escape | No | Moderate | Future (breaks: Chromium needs `--no-sandbox`, debuggers blocked, Docker incompatible; everything else works) |
 
 ### Recommended incremental order
 
