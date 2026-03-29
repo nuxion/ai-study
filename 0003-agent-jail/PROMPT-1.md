@@ -18,8 +18,9 @@ For each option (ai-jail and custom bwrap script), determine:
 - Can Chromium launch inside the sandbox without `--no-sandbox` (Chromium's own flag)?
 - Which bwrap flags or ai-jail options are needed (e.g., `--dev /dev`, `/dev/shm` mount, seccomp exceptions)?
 - Does `--no-gpu` or `--no-display` in ai-jail break headless Chromium?
-
+- also evaluate the option of using remote debuging port to connect from the sandbox to an external browser
 Clone https://github.com/nuxion/browser-tool/ with clone-source and review its dependencies.
+
 
 ### 2. Environment Variables
 
