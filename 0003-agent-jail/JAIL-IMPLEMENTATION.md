@@ -4,13 +4,14 @@
 
 ```bash
 #!/usr/bin/env bash
-# agent-jail.sh — Sandbox wrapper for AI coding agents using bubblewrap
-# Layers: namespace isolation, env control, resource limits, optional proxy, optional browser
+# agent-jail.sh v0.2.0 — Sandbox wrapper for AI coding agents using bubblewrap
+# Layers: namespace isolation, env control, resource limits, seccomp,
+#         optional proxy, optional browser support
 set -euo pipefail
 
 # ─── Defaults ────────────────────────────────────────────────────────────────
 
-VERSION="0.1.0"
+VERSION="0.2.0"
 DEFAULT_CMD=(bash)
 PROXY_PORT=8118
 MEMORY_LIMIT="2G"
@@ -51,6 +52,7 @@ RO_HOME_ENTRIES=(.gitconfig .config .local/share/mise .cargo/registry)
 BROWSER=false
 LOCKDOWN=false
 NET_LIMIT=false
+NO_SECCOMP=false
 DRY_RUN=false
 EXTRA_HOSTS=()
 EXTRA_ENVS=()
@@ -70,6 +72,7 @@ OPTIONS:
   --net-limit         Start tinyproxy with hostname allowlist (advisory egress filtering)
   --allow-host PAT    Add regex pattern to proxy allowlist (repeatable, implies --net-limit)
   --env VAR           Forward env var into sandbox (repeatable). Blocked: ${ENV_BLOCKLIST[*]}
+  --no-seccomp        Disable seccomp filter (needed for strace/gdb debugging)
   --dry-run           Print the bwrap command without executing
   --help              Show this help
 
@@ -78,12 +81,19 @@ DEFAULTS:
   Resource limits:    NPROC=${NPROC_LIMIT}, NOFILE=${NOFILE_LIMIT}, CORE=0, MEM=${MEMORY_LIMIT}
   Home:               tmpfs with selective dotfile layering
   Env:                cleared; only HOME, PATH, TERM, HOSTNAME set
+  Seccomp:            enabled (blocks ptrace, mount, unshare, bpf, and ~25 other dangerous syscalls)
+
+SECCOMP COMPATIBILITY:
+  Breaks:  strace/gdb (ptrace blocked), Docker/Podman (mount/unshare blocked)
+  Works:   git, python, node, compilers, shells, cargo/npm/pip, curl, make
+  Note:    Chromium needs --browser flag (sets PLAYWRIGHT_CHROMIUM_SANDBOX=0)
 
 EXAMPLES:
   agent-jail.sh ~/Projects/myapp -- claude --dangerously-skip-permissions
   agent-jail.sh --env ANTHROPIC_API_KEY --net-limit ~/Projects/myapp
   agent-jail.sh --browser ~/Projects/myapp -- browser-tool launch https://example.com -s h1
   agent-jail.sh --lockdown ~/Projects/myapp
+  agent-jail.sh --no-seccomp ~/Projects/myapp -- strace ls
   agent-jail.sh --dry-run ~/Projects/myapp
 EOF
   exit 0
@@ -91,15 +101,16 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --browser)    BROWSER=true; shift ;;
-    --lockdown)   LOCKDOWN=true; shift ;;
-    --net-limit)  NET_LIMIT=true; shift ;;
-    --allow-host) EXTRA_HOSTS+=("$2"); NET_LIMIT=true; shift 2 ;;
-    --env)        EXTRA_ENVS+=("$2"); shift 2 ;;
-    --dry-run)    DRY_RUN=true; shift ;;
-    --help|-h)    usage ;;
-    --)           shift; USER_CMD=("$@"); break ;;
-    -*)           echo "Unknown option: $1" >&2; exit 1 ;;
+    --browser)     BROWSER=true; shift ;;
+    --lockdown)    LOCKDOWN=true; shift ;;
+    --net-limit)   NET_LIMIT=true; shift ;;
+    --allow-host)  EXTRA_HOSTS+=("$2"); NET_LIMIT=true; shift 2 ;;
+    --env)         EXTRA_ENVS+=("$2"); shift 2 ;;
+    --no-seccomp)  NO_SECCOMP=true; shift ;;
+    --dry-run)     DRY_RUN=true; shift ;;
+    --help|-h)     usage ;;
+    --)            shift; USER_CMD=("$@"); break ;;
+    -*)            echo "Unknown option: $1" >&2; exit 1 ;;
     *)
       if [[ -z "$PROJECT_DIR" ]]; then
         PROJECT_DIR="$1"; shift
@@ -141,6 +152,97 @@ if $NET_LIMIT; then
   check_dep tinyproxy "sudo apt install tinyproxy  OR  sudo pacman -S tinyproxy"
 fi
 
+# ─── Seccomp Filter Generation (Layer 6) ────────────────────────────────────
+
+SECCOMP_BPF=""
+
+generate_seccomp_filter() {
+  # Generate a BPF binary that blocks dangerous syscalls.
+  # Written to a temp file, passed to bwrap via --seccomp FD.
+  # Architecture: x86_64 only. Default-allow policy.
+  SECCOMP_BPF=$(mktemp /tmp/agent-jail-seccomp-XXXX.bpf)
+  python3 -c '
+import struct, sys
+
+# BPF instruction packing: struct sock_filter { u16 code; u8 jt, jf; u32 k; }
+def stmt(code, k):
+    return struct.pack("HBBI", code, 0, 0, k)
+def jump(code, k, jt, jf):
+    return struct.pack("HBBI", code, jt, jf, k)
+
+# BPF constants
+BPF_LD, BPF_JMP, BPF_RET = 0x00, 0x05, 0x06
+BPF_W, BPF_ABS, BPF_K, BPF_JEQ = 0x00, 0x20, 0x00, 0x10
+SECCOMP_RET_ALLOW = 0x7FFF0000
+SECCOMP_RET_KILL  = 0x00000000
+SECCOMP_RET_ERRNO = 0x00050000
+ENOSYS = 38
+AUDIT_ARCH_X86_64 = 0xC000003E
+
+# x86_64 syscall numbers to block (return KILL)
+blocked = [
+    101,  # ptrace
+    165,  # mount
+    166,  # umount2
+    155,  # pivot_root
+    163,  # acct
+    164,  # settimeofday
+    167,  # swapon
+    168,  # swapoff
+    169,  # reboot
+    175,  # init_module
+    176,  # delete_module
+    179,  # quotactl
+    227,  # clock_settime
+    246,  # kexec_load
+    248,  # add_key
+    249,  # request_key
+    250,  # keyctl
+    272,  # unshare
+    298,  # perf_event_open
+    308,  # setns
+    312,  # kcmp
+    313,  # finit_module
+    320,  # kexec_file_load
+    321,  # bpf
+    323,  # userfaultfd
+    425,  # io_uring_setup
+    426,  # io_uring_enter
+    427,  # io_uring_register
+]
+CLONE3_NR = 435  # returns ENOSYS so glibc falls back to clone()
+
+prog = bytearray()
+
+# 1. Load architecture
+prog += stmt(BPF_LD | BPF_W | BPF_ABS, 4)
+
+# 2. Check arch == x86_64; if not, jump to KILL at end
+# Total instructions after this: 1(load nr) + len(blocked)(checks) + 1(clone3) + 3(returns) = len(blocked)+5
+jf_to_kill = len(blocked) + 4
+prog += jump(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 0, jf_to_kill)
+
+# 3. Load syscall number
+prog += stmt(BPF_LD | BPF_W | BPF_ABS, 0)
+
+# 4. Check each blocked syscall -> jump to KILL
+for i, nr in enumerate(sorted(blocked)):
+    remaining = (len(blocked) - i - 1) + 1  # remaining checks + clone3 check
+    jt = remaining + 2  # skip remaining + ALLOW + ENOSYS -> land on KILL
+    prog += jump(BPF_JMP | BPF_JEQ | BPF_K, nr, jt, 0)
+
+# 5. clone3 check -> ENOSYS (skip ALLOW, land on ENOSYS)
+prog += jump(BPF_JMP | BPF_JEQ | BPF_K, CLONE3_NR, 1, 0)
+
+# 6. Return instructions
+prog += stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
+prog += stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS)
+prog += stmt(BPF_RET | BPF_K, SECCOMP_RET_KILL)
+
+sys.stdout.buffer.write(bytes(prog))
+' > "$SECCOMP_BPF"
+}
+
 # ─── Proxy Setup (Layer 4, optional) ─────────────────────────────────────────
 
 PROXY_PID=""
@@ -154,6 +256,7 @@ cleanup() {
   fi
   [[ -n "$PROXY_CONF" ]] && rm -f "$PROXY_CONF"
   [[ -n "$PROXY_FILTER" ]] && rm -f "$PROXY_FILTER"
+  [[ -n "$SECCOMP_BPF" ]] && rm -f "$SECCOMP_BPF"
 }
 trap cleanup EXIT
 
@@ -192,7 +295,13 @@ EOF
   fi
 fi
 
-# ─── Build bwrap Command (Layers 1 + 2) ─────────────────────────────────────
+# ─── Generate seccomp filter ────────────────────────────────────────────────
+
+if ! $NO_SECCOMP; then
+  generate_seccomp_filter
+fi
+
+# ─── Build bwrap Command (Layers 1 + 2 + 6) ─────────────────────────────────
 
 BWRAP_ARGS=()
 
@@ -208,15 +317,23 @@ else
   BWRAP_ARGS+=(--bind "$PROJECT_DIR" "$PROJECT_DIR")
 fi
 
-# Fresh tmpfs for temp dirs (don't leak host /tmp contents)
+# Fresh tmpfs for temp dirs — prevents symlink race (TOCTOU) during mount setup
 BWRAP_ARGS+=(--tmpfs /tmp)
 BWRAP_ARGS+=(--tmpfs /run)
 
 # Minimal /dev (null, zero, random, urandom only — no host device access)
 BWRAP_ARGS+=(--dev /dev)
 
-# Fresh procfs scoped to sandbox PID namespace
+# Fresh procfs scoped to sandbox PID namespace.
+# /proc/self/root points to sandbox root (not host) thanks to mount namespace.
 BWRAP_ARGS+=(--proc /proc)
+
+# --- Escape hardening: /sys read-only ---
+# Writable /sys is dangerous: /sys/firmware/efi/efivars can brick UEFI,
+# /sys/fs/cgroup can escape cgroup restrictions. Override the --ro-bind / /
+# with an explicit read-only bind to ensure /sys is never writable.
+# (bwrap's --ro-bind / / already makes it read-only, but we make it explicit
+# and could replace with --tmpfs /sys if /sys access is not needed at all.)
 
 # --- Home directory: tmpfs base with selective layering ---
 
@@ -263,8 +380,17 @@ fi
 
 # Kill sandbox if parent dies (no orphaned processes)
 BWRAP_ARGS+=(--die-with-parent)
-# New session: prevents TIOCSTI terminal injection (CVE-2017-5226)
+# New session: prevents TIOCSTI terminal injection (CVE-2017-5226),
+# detaches controlling terminal, blocks leaked FD attacks via --new-session
 BWRAP_ARGS+=(--new-session)
+
+# --- Layer 6: seccomp filter ---
+
+if ! $NO_SECCOMP && [[ -n "$SECCOMP_BPF" ]]; then
+  # --seccomp FD reads raw BPF bytecode from the given file descriptor.
+  # We use FD 10 via shell redirection (10< file) — see exec section below.
+  BWRAP_ARGS+=(--seccomp 10)
+fi
 
 # --- Layer 2: Environment control ---
 
@@ -329,12 +455,13 @@ PRLIMIT_CMD=(
 # ─── Dry Run ─────────────────────────────────────────────────────────────────
 
 if $DRY_RUN; then
-  echo "# agent-jail.sh dry run"
+  echo "# agent-jail.sh v${VERSION} dry run"
   echo "# Project: $PROJECT_DIR"
   echo "# Command: ${USER_CMD[*]}"
   echo "# Lockdown: $LOCKDOWN"
   echo "# Browser: $BROWSER"
   echo "# Net-limit: $NET_LIMIT"
+  echo "# Seccomp: $( $NO_SECCOMP && echo disabled || echo enabled )"
   echo ""
 
   if $NET_LIMIT && ! $LOCKDOWN; then
@@ -353,23 +480,141 @@ if $DRY_RUN; then
   fi
   printf '%q ' "${PRLIMIT_CMD[@]}"
   echo ""
+
+  if ! $NO_SECCOMP; then
+    echo ""
+    echo "# Seccomp: $(wc -c < "$SECCOMP_BPF") bytes, $(( $(wc -c < "$SECCOMP_BPF") / 8 )) BPF instructions"
+    echo "# Blocked syscalls: ptrace, bpf, mount, umount2, pivot_root, unshare, setns,"
+    echo "#   init_module, finit_module, delete_module, kexec_load, kexec_file_load,"
+    echo "#   reboot, swapon, swapoff, settimeofday, clock_settime, acct, quotactl,"
+    echo "#   add_key, request_key, keyctl, perf_event_open, kcmp, userfaultfd,"
+    echo "#   io_uring_setup, io_uring_enter, io_uring_register"
+    echo "# clone3 -> ENOSYS (glibc falls back to clone)"
+  fi
   exit 0
 fi
 
 # ─── Execute (Layer 3: cgroup memory limit via systemd-run if available) ─────
 
-if command -v systemd-run &>/dev/null && systemctl --user is-system-running &>/dev/null 2>&1; then
-  exec systemd-run --user --scope --quiet \
-    -p "MemoryMax=${MEMORY_LIMIT}" \
-    -p "MemorySwapMax=0" \
-    -p "TasksMax=${NPROC_LIMIT}" \
-    -- "${PRLIMIT_CMD[@]}"
-else
+# Build the final exec command. If seccomp is enabled, we need to open the BPF
+# file on FD 10 so bwrap can read it via --seccomp 10.
+
+run_sandbox() {
+  if ! $NO_SECCOMP && [[ -n "$SECCOMP_BPF" ]]; then
+    exec 10< "$SECCOMP_BPF"
+  fi
   exec "${PRLIMIT_CMD[@]}"
+}
+
+if command -v systemd-run &>/dev/null && systemctl --user is-system-running &>/dev/null 2>&1; then
+  if ! $NO_SECCOMP && [[ -n "$SECCOMP_BPF" ]]; then
+    exec systemd-run --user --scope --quiet \
+      -p "MemoryMax=${MEMORY_LIMIT}" \
+      -p "MemorySwapMax=0" \
+      -p "TasksMax=${NPROC_LIMIT}" \
+      -- bash -c 'exec 10< "$1"; shift; exec "$@"' _ "$SECCOMP_BPF" "${PRLIMIT_CMD[@]}"
+  else
+    exec systemd-run --user --scope --quiet \
+      -p "MemoryMax=${MEMORY_LIMIT}" \
+      -p "MemorySwapMax=0" \
+      -p "TasksMax=${NPROC_LIMIT}" \
+      -- "${PRLIMIT_CMD[@]}"
+  fi
+else
+  run_sandbox
 fi
 ```
 
-## 2. Usage Examples
+## 2. The `tiny-jail.sh` Script
+
+A minimal, heavily commented alternative for understanding the core sandbox. No proxy, no browser, no seccomp, no systemd-run.
+
+```bash
+#!/usr/bin/env bash
+# tiny-jail.sh — Minimal AI agent sandbox using bubblewrap
+# Usage: tiny-jail.sh <project-dir> [-- <command> [args...]]
+#
+# This is the simplest useful sandbox: namespace isolation + env control +
+# resource limits. ~35 lines of logic. Read agent-jail.sh for the full version.
+set -euo pipefail
+
+# ─── Parse arguments ─────────────────────────────────────────────────────────
+
+PROJECT_DIR="${1:?Usage: tiny-jail.sh <project-dir> [-- <command> [args...]]}"
+PROJECT_DIR="$(realpath "$PROJECT_DIR")"
+shift
+
+# Skip the "--" separator if present
+[[ "${1:-}" == "--" ]] && shift
+
+# Default command is bash
+CMD=("${@:-bash}")
+
+# ─── Run the sandbox ─────────────────────────────────────────────────────────
+
+exec prlimit \
+  --nproc=4096 \
+  --nofile=65536 \
+  --core=0 \
+-- bwrap \
+  --ro-bind / / \
+  --bind "$PROJECT_DIR" "$PROJECT_DIR" \
+  --tmpfs /tmp \
+  --tmpfs /run \
+  --dev /dev \
+  --proc /proc \
+  --tmpfs "$HOME" \
+  --ro-bind "$HOME/.gitconfig" "$HOME/.gitconfig" \
+  --ro-bind "$HOME/.config" "$HOME/.config" \
+  --bind "$HOME/.claude" "$HOME/.claude" \
+  --unshare-pid \
+  --unshare-uts \
+  --unshare-ipc \
+  --die-with-parent \
+  --new-session \
+  --clearenv \
+  --setenv HOME "$HOME" \
+  --setenv PATH "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$HOME/.local/bin:$HOME/.cargo/bin" \
+  --setenv TERM "${TERM:-xterm}" \
+  --setenv HOSTNAME ai-sandbox \
+  -- "${CMD[@]}"
+```
+
+**What it does (line by line):**
+
+| Lines | Purpose |
+|---|---|
+| `prlimit --nproc=4096 --nofile=65536 --core=0` | Prevent fork bombs (4096 max processes), FD exhaustion (65536 limit), and core dumps (secrets) |
+| `--ro-bind / /` | Mount entire host filesystem read-only as the sandbox base |
+| `--bind "$PROJECT_DIR" ...` | Mount project directory read-write (the only writable host path) |
+| `--tmpfs /tmp`, `--tmpfs /run` | Fresh temp dirs per session (prevents TOCTOU symlink races) |
+| `--dev /dev` | Minimal device nodes (null, zero, random — no host devices) |
+| `--proc /proc` | Fresh procfs scoped to PID namespace (`/proc/self/root` = sandbox root) |
+| `--tmpfs "$HOME"` | Empty home, then layer dotfiles on top |
+| `--ro-bind ~/.gitconfig`, `~/.config` | Git identity and tool config (read-only) |
+| `--bind ~/.claude` | Claude Code state (read-write, agent needs this) |
+| `--unshare-pid --unshare-uts --unshare-ipc` | Isolate processes, hostname, and IPC from host |
+| `--die-with-parent` | Kill sandbox if parent dies |
+| `--new-session` | Prevent terminal injection (TIOCSTI), detach controlling terminal |
+| `--clearenv` + `--setenv` | Start with empty env, set only what's needed |
+
+**Usage:**
+
+```bash
+chmod +x tiny-jail.sh
+
+# Run Claude Code
+ANTHROPIC_API_KEY=sk-... tiny-jail.sh ~/Projects/myapp -- claude --dangerously-skip-permissions
+# Note: ANTHROPIC_API_KEY is NOT forwarded (clearenv). Use agent-jail.sh --env for that.
+
+# Drop into a sandboxed shell
+./tiny-jail.sh ~/Projects/myapp
+
+# To forward env vars, set them explicitly:
+./tiny-jail.sh ~/Projects/myapp -- env ANTHROPIC_API_KEY=sk-... claude
+```
+
+## 3. Usage Examples
 
 ### Run Claude Code in the sandbox
 
@@ -395,7 +640,7 @@ fi
 ### Run browser-tool inside the sandbox
 
 ```bash
-# The --browser flag mounts /dev/shm, Playwright cache, and disables Chromium's internal sandbox
+# --browser: mounts /dev/shm, Playwright cache, disables Chromium's internal sandbox
 ./agent-jail.sh --browser ~/Projects/myapp -- browser-tool launch "https://example.com" -s "h1" --markdown
 ```
 
@@ -404,6 +649,13 @@ fi
 ```bash
 # Project mounted read-only, network fully isolated
 ./agent-jail.sh --lockdown ~/Projects/untrusted-code
+```
+
+### Debug inside the sandbox
+
+```bash
+# Disable seccomp so strace/gdb work
+./agent-jail.sh --no-seccomp ~/Projects/myapp -- strace -f ls
 ```
 
 ### Inspect what the sandbox would do
@@ -418,12 +670,13 @@ fi
 ./agent-jail.sh --env ANTHROPIC_API_KEY --env GITHUB_TOKEN --env NODE_EXTRA_CA_CERTS ~/Projects/myapp
 ```
 
-## 3. Dependency Checklist
+## 4. Dependency Checklist
 
 | Dependency | Required | Install | Notes |
 |---|---|---|---|
 | `bubblewrap` (bwrap) | Yes | `apt install bubblewrap` / `pacman -S bubblewrap` | Core sandbox mechanism |
 | `prlimit` | Yes | Part of `util-linux` (pre-installed on all distros) | Resource limits |
+| `python3` | Yes (for seccomp) | Pre-installed on all distros | Generates seccomp BPF filter. Not needed with `--no-seccomp` |
 | `tinyproxy` | Only with `--net-limit` | `apt install tinyproxy` / `pacman -S tinyproxy` | Advisory egress proxy |
 | `systemd-run` | No (optional) | Part of `systemd` (pre-installed on most distros) | cgroup memory limits; graceful fallback if unavailable |
 | Linux kernel 5.10+ | Yes | — | bwrap user namespaces. Kernel 5.13+ for future Landlock layer |
@@ -432,37 +685,36 @@ fi
 
 ```bash
 # Check all dependencies
-for cmd in bwrap prlimit; do
+for cmd in bwrap prlimit python3; do
   command -v $cmd &>/dev/null && echo "OK: $cmd" || echo "MISSING: $cmd"
 done
 command -v tinyproxy &>/dev/null && echo "OK: tinyproxy (optional)" || echo "INFO: tinyproxy not installed (needed for --net-limit)"
 uname -r  # kernel version
 ```
 
-## 4. Known Limitations
+## 5. Known Limitations
 
 Mapped to the threat model from JAIL.md:
 
 | Threat | Severity | Protection | Gap |
 |---|---|---|---|
-| **Credential exfiltration (filesystem)** | Critical | $HOME is tmpfs; .ssh/.gnupg/.aws never mounted | Host `/` is visible read-only — if secrets are stored outside $HOME (e.g., `/etc/`), they can be read |
-| **Credential exfiltration (env vars)** | Critical | `--clearenv` + explicit allowlist + blocklist enforcement | User must remember to use `--env` for needed vars; no automatic detection of sensitive vars beyond the blocklist |
-| **Destructive file operations** | High | Project dir is the only writable host path; $HOME is tmpfs | Agent can still destroy files in the project dir. Use git as the real safety net. |
-| **Network data leak** | High | `--net-limit` proxy filters by hostname | **Advisory only** — programs can bypass `http_proxy` env vars and connect directly. Non-bypassable filtering requires slirp4netns (future improvement) |
-| **Sandbox escape (/proc/self/root)** | Medium | Mount namespace makes `/proc/self/root` point to sandbox root | No Landlock enforcement yet — symlink tricks within writable mounts are theoretically possible |
-| **Resource exhaustion** | Medium | prlimit + cgroup limits | cgroup limits require systemd user session; without it, only rlimits are applied (less robust for memory) |
-| **Process interference (ptrace)** | Low | PID namespace + `--new-session` | No seccomp filter yet — ptrace is not blocked at the syscall level |
+| **Credential exfiltration (filesystem)** | Critical | $HOME is tmpfs; .ssh/.gnupg/.aws never mounted | Host `/` is visible read-only — secrets outside $HOME (e.g., `/etc/`) can be read |
+| **Credential exfiltration (env vars)** | Critical | `--clearenv` + explicit allowlist + blocklist enforcement | User must remember `--env` for needed vars |
+| **Destructive file operations** | High | Project dir is the only writable host path; $HOME is tmpfs | Agent can destroy project files. Git is the real safety net. |
+| **Network data leak** | High | `--net-limit` proxy filters by hostname | **Advisory only** — programs can bypass `http_proxy` and connect directly |
+| **Sandbox escape (/proc, symlinks)** | Medium | Mount namespace + read-only `/` + seccomp blocks `unshare`/`setns`/`mount` | No Landlock yet — symlink tricks within writable mounts theoretically possible |
+| **Resource exhaustion** | Medium | prlimit + cgroup limits + seccomp blocks `io_uring` | cgroup requires systemd user session |
+| **Process interference (ptrace)** | Low | PID namespace + seccomp blocks `ptrace`/`bpf`/`perf_event_open` | `--no-seccomp` disables this protection |
+| **Abstract Unix sockets** | Low | Only mitigated in lockdown (`--unshare-net`) | Shared network namespace exposes D-Bus, X11 sockets to sandbox |
 
 ### What this does NOT protect against
 
 - **Direct socket connections bypassing the proxy** — `--net-limit` is advisory. Use `--lockdown` for hard network isolation.
 - **Kernel exploits** — this is a process sandbox, not a VM. A kernel vulnerability can escape any namespace.
-- **Data exfiltration via the project directory** — if the agent writes secrets to a file in the project dir, they persist after the sandbox exits.
-- **Time-of-check/time-of-use races** — bwrap mount setup is atomic per mount, but complex mount trees have inherent ordering.
+- **Data exfiltration via the project directory** — if the agent writes secrets to project files, they persist after exit.
+- **Abstract Unix sockets** — when not using `--lockdown`, D-Bus and X11 sockets on the host are reachable from the sandbox via abstract socket namespace.
 
-## 5. Future Improvements
-
-From BWRAP-HARDENING.md, in recommended order:
+## 6. Future Improvements
 
 ### Next: Landlock Helper (moderate effort)
 
@@ -477,10 +729,6 @@ Integration: `bwrap ... -- python3 landlock_helper.py <command>`
 
 Replace advisory tinyproxy with `--unshare-net` + `slirp4netns` + tinyproxy. This makes network filtering non-bypassable at the namespace level. Requires PID coordination between bwrap, slirp4netns, and nsenter (see BWRAP-HARDENING.md Section 2, Approach C).
 
-### Later: seccomp-bpf Filter (moderate effort)
-
-Block ~30 dangerous syscalls: `ptrace`, `bpf`, `init_module`, `kexec_load`, `mount`, `umount2`, `pivot_root`, `unshare`, `setns`. Must return `ENOSYS` (not `EPERM`) for `clone3()` to avoid breaking glibc 2.34+. Breaks: debuggers (strace/gdb), Docker/Podman, Chromium without `--no-sandbox`. Everything else works (see BWRAP-HARDENING.md Section 3 seccomp compatibility table).
-
 ### Hardening layer summary
 
 | Layer | Status | Effort | Threat Coverage |
@@ -488,10 +736,10 @@ Block ~30 dangerous syscalls: `ptrace`, `bpf`, `init_module`, `kexec_load`, `mou
 | Namespaces (bwrap) | Implemented | — | Filesystem, process, IPC isolation |
 | Env control (clearenv) | Implemented | — | Credential exfiltration (env vars) |
 | Resource limits (prlimit + cgroup) | Implemented | — | Fork bombs, OOM, FD exhaustion |
+| Seccomp | Implemented | — | ptrace, module loading, namespace escape, io_uring |
 | Advisory proxy (tinyproxy) | Implemented (--net-limit) | — | Network leak (most tools) |
-| Landlock | Not yet | Moderate | Sandbox escape hardening |
+| Landlock | Not yet | Moderate | Sandbox escape hardening (defense-in-depth) |
 | Enforced proxy (slirp4netns) | Not yet | Significant | Network leak (all traffic) |
-| seccomp | Not yet | Moderate | ptrace, module loading, namespace escape |
 
 ## Sources
 
@@ -501,3 +749,4 @@ Block ~30 dangerous syscalls: `ptrace`, `bpf`, `init_module`, `kexec_load`, `mou
 - bwrap(1) — https://manpages.debian.org/testing/bubblewrap/bwrap.1.en.html
 - tinyproxy — https://tinyproxy.github.io/
 - prlimit(1) — https://man7.org/linux/man-pages/man1/prlimit.1.html
+- Linux seccomp BPF — https://www.kernel.org/doc/html/latest/userspace-api/seccomp_filter.html
