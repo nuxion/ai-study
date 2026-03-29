@@ -58,3 +58,36 @@ Mirascope has `@ops.version()`, Pydantic AI has Logfire integration, Hermes has 
 - Just callbacks (minimal, flexible)
 - OpenTelemetry spans
 - Both
+
+## Tool Execution Decisions (from TOOL.md analysis)
+
+### 10. Fallback Parsing Format
+When the provider doesn't support native tool calling, what text format should the library expect for tool calls?
+- JSON blobs: `{"name": ..., "arguments": ...}` (smolagents approach)
+- XML tags: `<tool_call><name>...</name><arguments>...</arguments></tool_call>`
+- Markdown-based
+- Configurable per-provider
+
+### 11. Code Execution: Built-in vs Plugin
+Should `PythonInterpreter` ship with the core library or be a separate optional package?
+- **Built-in**: More useful out of the box, but increases security surface and dependencies
+- **Plugin**: Cleaner core, but requires extra install for a very common use case
+- **Built-in with opt-in**: Ship the code but require explicit instantiation (no auto-registration)
+
+### 12. Parallel vs Sequential Tool Execution Default
+When the provider returns multiple tool calls in one response:
+- **Sequential** (safe default — pydantic-ai, mirascope approach)
+- **Parallel** (faster — smolagents ToolCallingAgent approach with ThreadPoolExecutor)
+- **Configurable** with sequential as default
+
+### 13. Tool State Management
+Should persistent state across tool calls (e.g., PythonInterpreter variables) be:
+- **Tool-level**: Each tool manages its own state (`self._state`)
+- **Agent-level**: Agent provides a shared `state` dict tools can read/write (smolagents approach)
+- **Both**: Tools have private state, agent has shared state
+
+### 14. Remote Executor Interface
+If we later support sandboxed execution (Docker, E2B, Wasm):
+- **Strategy pattern**: `PythonInterpreter(executor=DockerExecutor())` — one tool, pluggable backends
+- **Separate tool classes**: `LocalPythonInterpreter` vs `DockerPythonInterpreter`
+- **Executor protocol**: Define a `PythonExecutor` protocol, let users provide their own
