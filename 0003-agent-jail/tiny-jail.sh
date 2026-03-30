@@ -75,7 +75,7 @@ BWRAP_CMD=(
     --ro-bind "$HOME/.gitconfig" "$HOME/.gitconfig"
     --ro-bind "$HOME/.config" "$HOME/.config"
     --bind "$HOME/.claude" "$HOME/.claude"
-    --ro-bind "$HOME/.claude.json" "$HOME/.claude.json"
+    --bind "$HOME/.claude.json" "$HOME/.claude.json"
     --ro-bind "$HOME/.local" "$HOME/.local"
     "${TOOLCHAIN_BINDS[@]}"
     --bind "$PROJECT_DIR" "$PROJECT_DIR"

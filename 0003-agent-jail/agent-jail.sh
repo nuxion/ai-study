@@ -40,7 +40,10 @@ SENSITIVE_DIRS=(.ssh .gnupg .aws .mozilla .password-store)
 AI_TOOL_DIRS=(.claude .codex .aider .opencode)
 
 # Dotfiles/dirs mounted read-only inside $HOME tmpfs
-RO_HOME_ENTRIES=(.gitconfig .config .local .cargo/registry .claude.json)
+RO_HOME_ENTRIES=(.gitconfig .config .local .cargo/registry)
+
+# Files that AI tools need to read AND write (e.g. token refresh, settings)
+RW_HOME_FILES=(.claude.json)
 
 # ─── CLI Parsing ─────────────────────────────────────────────────────────────
 
@@ -366,6 +369,11 @@ BWRAP_ARGS+=(--tmpfs "$HOME")
 # AI tool dirs: read-write (agent needs to write state here)
 for dir in "${AI_TOOL_DIRS[@]}"; do
   [[ -d "$HOME/$dir" ]] && BWRAP_ARGS+=(--bind "$HOME/$dir" "$HOME/$dir")
+done
+
+# AI tool files: read-write (e.g. .claude.json needs write for token refresh)
+for f in "${RW_HOME_FILES[@]}"; do
+  [[ -f "$HOME/$f" ]] && BWRAP_ARGS+=(--bind "$HOME/$f" "$HOME/$f")
 done
 
 # Read-only dotfiles (config, git identity, etc.)
