@@ -40,7 +40,7 @@ SENSITIVE_DIRS=(.ssh .gnupg .aws .mozilla .password-store)
 AI_TOOL_DIRS=(.claude .codex .aider .opencode)
 
 # Dotfiles/dirs mounted read-only inside $HOME tmpfs
-RO_HOME_ENTRIES=(.gitconfig .config .local/share/mise .cargo/registry)
+RO_HOME_ENTRIES=(.gitconfig .config .local .cargo/registry .claude.json)
 
 # ─── CLI Parsing ─────────────────────────────────────────────────────────────
 
@@ -129,6 +129,35 @@ fi
 if [[ ${#USER_CMD[@]} -eq 0 ]]; then
   USER_CMD=("${DEFAULT_CMD[@]}")
 fi
+
+# ─── Detect toolchain directories ───────────────────────────────────────────
+# Bind-mount well-known toolchain dirs (read-only) and extend PATH so that
+# tools like claude/node/python are available both as direct commands and
+# inside interactive bash sessions.
+
+TOOLCHAIN_BINDS=()
+TOOLCHAIN_PATH=""
+
+KNOWN_TOOLCHAINS=(
+  ".nvm:versions/node/*/bin"
+  ".volta:bin"
+  ".fnm:node-versions/*/installation/bin"
+  ".local/share/mise:installs/*/latest/bin"
+  ".deno:bin"
+)
+
+for entry in "${KNOWN_TOOLCHAINS[@]}"; do
+  tc_dir="${entry%%:*}"
+  bin_pattern="${entry#*:}"
+  tc_full="$HOME/$tc_dir"
+
+  [[ -d "$tc_full" ]] || continue
+  TOOLCHAIN_BINDS+=(--ro-bind "$tc_full" "$tc_full")
+
+  for bin_dir in $tc_full/$bin_pattern; do
+    [[ -d "$bin_dir" ]] && TOOLCHAIN_PATH="$bin_dir:$TOOLCHAIN_PATH"
+  done
+done
 
 # --new-session calls setsid() which detaches the controlling terminal.
 # Without a PTY, bash prints "cannot set terminal process group" and disables
@@ -312,13 +341,6 @@ BWRAP_ARGS=()
 # Read-only base: entire host filesystem visible but not writable
 BWRAP_ARGS+=(--ro-bind / /)
 
-# Project directory: read-write (or read-only in lockdown)
-if $LOCKDOWN; then
-  BWRAP_ARGS+=(--ro-bind "$PROJECT_DIR" "$PROJECT_DIR")
-else
-  BWRAP_ARGS+=(--bind "$PROJECT_DIR" "$PROJECT_DIR")
-fi
-
 # Fresh tmpfs for temp dirs — prevents symlink race (TOCTOU) during mount setup
 BWRAP_ARGS+=(--tmpfs /tmp)
 BWRAP_ARGS+=(--tmpfs /run)
@@ -350,6 +372,17 @@ done
 for entry in "${RO_HOME_ENTRIES[@]}"; do
   [[ -e "$HOME/$entry" ]] && BWRAP_ARGS+=(--ro-bind "$HOME/$entry" "$HOME/$entry")
 done
+
+# Toolchain directories: read-only bind for detected version managers
+BWRAP_ARGS+=("${TOOLCHAIN_BINDS[@]}")
+
+# Project directory: mounted AFTER --tmpfs $HOME so it isn't shadowed
+# when the project lives under $HOME
+if $LOCKDOWN; then
+  BWRAP_ARGS+=(--ro-bind "$PROJECT_DIR" "$PROJECT_DIR")
+else
+  BWRAP_ARGS+=(--bind "$PROJECT_DIR" "$PROJECT_DIR")
+fi
 
 # --- Browser support (Layer 5, optional) ---
 
@@ -386,6 +419,9 @@ BWRAP_ARGS+=(--die-with-parent)
 # detaches controlling terminal, blocks leaked FD attacks via --new-session
 BWRAP_ARGS+=(--new-session)
 
+# Set initial working directory to the project
+BWRAP_ARGS+=(--chdir "$PROJECT_DIR")
+
 # --- Layer 6: seccomp filter ---
 
 if ! $NO_SECCOMP && [[ -n "$SECCOMP_BPF" ]]; then
@@ -401,7 +437,9 @@ BWRAP_ARGS+=(--clearenv)
 
 # Minimal required env vars
 BWRAP_ARGS+=(--setenv HOME "$HOME")
-BWRAP_ARGS+=(--setenv PATH "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$HOME/.local/bin:$HOME/.cargo/bin")
+SANDBOX_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$HOME/.local/bin:$HOME/.cargo/bin"
+[[ -n "$TOOLCHAIN_PATH" ]] && SANDBOX_PATH="${TOOLCHAIN_PATH}$SANDBOX_PATH"
+BWRAP_ARGS+=(--setenv PATH "$SANDBOX_PATH")
 BWRAP_ARGS+=(--setenv TERM "${TERM:-xterm}")
 BWRAP_ARGS+=(--setenv HOSTNAME ai-sandbox)
 BWRAP_ARGS+=(--setenv LANG "${LANG:-C.UTF-8}")

@@ -8,15 +8,51 @@ set -euo pipefail
 
 # ─── Parse arguments ─────────────────────────────────────────────────────────
 
-PROJECT_DIR="${1:-$(pwd)}"
+# If first arg is "--", no project dir was given
+if [[ "${1:-}" == "--" ]]; then
+  PROJECT_DIR="$(pwd)"
+  shift
+else
+  PROJECT_DIR="${1:-$(pwd)}"
+  [[ $# -gt 0 ]] && shift
+  [[ "${1:-}" == "--" ]] && shift
+fi
 PROJECT_DIR="$(realpath "$PROJECT_DIR")"
-[[ $# -gt 0 ]] && shift
-
-# Skip the "--" separator if present
-[[ "${1:-}" == "--" ]] && shift
 
 # Default command is bash
 CMD=("${@:-bash}")
+
+# ─── Detect toolchain directories ───────────────────────────────────────────
+# Bind-mount well-known toolchain dirs (read-only) and extend PATH so that
+# tools like claude/node/python are available both as direct commands and
+# inside interactive bash sessions.
+
+TOOLCHAIN_BINDS=()
+TOOLCHAIN_PATH=""
+
+# Well-known toolchain directories under $HOME and their bin subdirectories.
+# Format: "dir:relative/bin/path" — if bin path is empty, we search for it.
+KNOWN_TOOLCHAINS=(
+  ".nvm:versions/node/*/bin"
+  ".volta:bin"
+  ".fnm:node-versions/*/installation/bin"
+  ".local/share/mise:installs/*/latest/bin"
+  ".deno:bin"
+)
+
+for entry in "${KNOWN_TOOLCHAINS[@]}"; do
+  tc_dir="${entry%%:*}"
+  bin_pattern="${entry#*:}"
+  tc_full="$HOME/$tc_dir"
+
+  [[ -d "$tc_full" ]] || continue
+  TOOLCHAIN_BINDS+=(--ro-bind "$tc_full" "$tc_full")
+
+  # Resolve bin directories via glob (most recent / highest version last)
+  for bin_dir in $tc_full/$bin_pattern; do
+    [[ -d "$bin_dir" ]] && TOOLCHAIN_PATH="$bin_dir:$TOOLCHAIN_PATH"
+  done
+done
 
 # Allocate a PTY so bash gets job control despite --new-session (setsid)
 if [[ -t 0 ]]; then
@@ -25,10 +61,12 @@ fi
 
 # ─── Run the sandbox ─────────────────────────────────────────────────────────
 
+SANDBOX_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$HOME/.local/bin:$HOME/.cargo/bin"
+[[ -n "$TOOLCHAIN_PATH" ]] && SANDBOX_PATH="${TOOLCHAIN_PATH}$SANDBOX_PATH"
+
 BWRAP_CMD=(
   bwrap
     --ro-bind / /
-    --bind "$PROJECT_DIR" "$PROJECT_DIR"
     --tmpfs /tmp
     --tmpfs /run
     --dev /dev
@@ -37,14 +75,19 @@ BWRAP_CMD=(
     --ro-bind "$HOME/.gitconfig" "$HOME/.gitconfig"
     --ro-bind "$HOME/.config" "$HOME/.config"
     --bind "$HOME/.claude" "$HOME/.claude"
+    --ro-bind "$HOME/.claude.json" "$HOME/.claude.json"
+    --ro-bind "$HOME/.local" "$HOME/.local"
+    "${TOOLCHAIN_BINDS[@]}"
+    --bind "$PROJECT_DIR" "$PROJECT_DIR"
     --unshare-pid
     --unshare-uts
     --unshare-ipc
     --die-with-parent
     --new-session
+    --chdir "$PROJECT_DIR"
     --clearenv
     --setenv HOME "$HOME"
-    --setenv PATH "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$HOME/.local/bin:$HOME/.cargo/bin"
+    --setenv PATH "$SANDBOX_PATH"
     --setenv TERM "${TERM:-xterm}"
     --setenv HOSTNAME ai-sandbox
     -- "${CMD[@]}"
