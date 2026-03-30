@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tiny-jail.sh — Minimal AI agent sandbox using bubblewrap
-# Usage: tiny-jail.sh <project-dir> [-- <command> [args...]]
+# Usage: tiny-jail.sh [<project-dir>] [-- <command> [args...]]
 #
 # This is the simplest useful sandbox: namespace isolation + env control +
 # resource limits + cgroup memory limits. ~50 lines of logic. Read agent-jail.sh for the full version.
@@ -8,15 +8,20 @@ set -euo pipefail
 
 # ─── Parse arguments ─────────────────────────────────────────────────────────
 
-PROJECT_DIR="${1:?Usage: tiny-jail.sh <project-dir> [-- <command> [args...]]}"
+PROJECT_DIR="${1:-$(pwd)}"
 PROJECT_DIR="$(realpath "$PROJECT_DIR")"
-shift
+[[ $# -gt 0 ]] && shift
 
 # Skip the "--" separator if present
 [[ "${1:-}" == "--" ]] && shift
 
 # Default command is bash
 CMD=("${@:-bash}")
+
+# Allocate a PTY so bash gets job control despite --new-session (setsid)
+if [[ -t 0 ]]; then
+  CMD=(script -qc "$(printf '%q ' "${CMD[@]}")" /dev/null)
+fi
 
 # ─── Run the sandbox ─────────────────────────────────────────────────────────
 

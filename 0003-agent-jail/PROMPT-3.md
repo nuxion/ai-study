@@ -37,8 +37,10 @@ Compatibility notes for `--help`:
 ## CLI Interface
 
 ```
-agent-jail.sh [OPTIONS] <project-dir> [-- <command> [args...]]
+agent-jail.sh [OPTIONS] [<project-dir>] [-- <command> [args...]]
 ```
+
+`<project-dir>` is optional — defaults to the current working directory (`pwd`).
 
 | Flag | Effect |
 |---|---|
@@ -51,7 +53,7 @@ agent-jail.sh [OPTIONS] <project-dir> [-- <command> [args...]]
 | `--dry-run` | Print the full command without executing |
 | `--help` | Usage summary with seccomp compatibility notes |
 
-Default command: `bash`. No root required. Linux kernel 5.10+.
+Default command: `bash`. Default project dir: `pwd`. No root required. Linux kernel 5.10+.
 
 ## Deliverables
 
@@ -65,6 +67,7 @@ A minimal (~50 lines), heavily commented alternative for understanding the core 
 - Resource limits (`prlimit --nproc=4096 --nofile=65536 --core=0`)
 - cgroup memory limits via `systemd-run` with graceful fallback
 - No proxy, no browser, no seccomp
+- `<project-dir>` optional, defaults to `pwd`
 
 ### 3. `JAIL-IMPLEMENTATION.md`
 Documentation covering:

@@ -64,7 +64,7 @@ usage() {
 agent-jail.sh v${VERSION} — Sandbox AI coding agents with bubblewrap
 
 USAGE:
-  agent-jail.sh [OPTIONS] <project-dir> [-- <command> [args...]]
+  agent-jail.sh [OPTIONS] [<project-dir>] [-- <command> [args...]]
 
 OPTIONS:
   --browser           Mount /dev/shm, Playwright cache, set PLAYWRIGHT_CHROMIUM_SANDBOX=0
@@ -122,8 +122,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "$PROJECT_DIR" ]]; then
-  echo "Error: <project-dir> is required. Run with --help for usage." >&2
-  exit 1
+  PROJECT_DIR="$(pwd)"
 fi
 
 PROJECT_DIR="$(realpath "$PROJECT_DIR")"
@@ -134,6 +133,14 @@ fi
 
 if [[ ${#USER_CMD[@]} -eq 0 ]]; then
   USER_CMD=("${DEFAULT_CMD[@]}")
+fi
+
+# --new-session calls setsid() which detaches the controlling terminal.
+# Without a PTY, bash prints "cannot set terminal process group" and disables
+# job control. Wrap the command with `script` to allocate a PTY inside the
+# sandbox, preserving both --new-session security and interactive shell UX.
+if [[ -t 0 ]]; then
+  USER_CMD=(script -qc "$(printf '%q ' "${USER_CMD[@]}")" /dev/null)
 fi
 
 # ─── Dependency Checks ───────────────────────────────────────────────────────
@@ -532,7 +539,7 @@ A minimal, heavily commented alternative for understanding the core sandbox. No 
 ```bash
 #!/usr/bin/env bash
 # tiny-jail.sh — Minimal AI agent sandbox using bubblewrap
-# Usage: tiny-jail.sh <project-dir> [-- <command> [args...]]
+# Usage: tiny-jail.sh [<project-dir>] [-- <command> [args...]]
 #
 # This is the simplest useful sandbox: namespace isolation + env control +
 # resource limits + cgroup memory limits. ~50 lines of logic. Read agent-jail.sh for the full version.
@@ -540,15 +547,20 @@ set -euo pipefail
 
 # ─── Parse arguments ─────────────────────────────────────────────────────────
 
-PROJECT_DIR="${1:?Usage: tiny-jail.sh <project-dir> [-- <command> [args...]]}"
+PROJECT_DIR="${1:-$(pwd)}"
 PROJECT_DIR="$(realpath "$PROJECT_DIR")"
-shift
+[[ $# -gt 0 ]] && shift
 
 # Skip the "--" separator if present
 [[ "${1:-}" == "--" ]] && shift
 
 # Default command is bash
 CMD=("${@:-bash}")
+
+# Allocate a PTY so bash gets job control despite --new-session (setsid)
+if [[ -t 0 ]]; then
+  CMD=(script -qc "$(printf '%q ' "${CMD[@]}")" /dev/null)
+fi
 
 # ─── Run the sandbox ─────────────────────────────────────────────────────────
 
